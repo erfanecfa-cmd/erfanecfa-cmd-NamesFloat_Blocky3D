@@ -4,22 +4,51 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Choose preview (sheets + storyboard + 10s clip) or full (4-chunk parallel MP4 at --crf=16)"
+        description: "Choose run mode"
         required: true
         type: choice
-        default: preview
+        default: preview_10s
         options:
-          - preview
+          - bugcheck
+          - castsheet
+          - preview_10s
           - full
+      chunks:
+        description: "Parallel chunks for FULL mode (GitHub free tier runs up to 20 at once)"
+        required: false
+        type: choice
+        default: "10"
+        options:
+          - "4"
+          - "8"
+          - "10"
+          - "16"
+          - "20"
 
 jobs:
   setup:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
+      project_dir: ${{ steps.locate.outputs.project_dir }}
       total_frames: ${{ steps.meta.outputs.total_frames }}
+      chunk_matrix: ${{ steps.meta.outputs.chunk_matrix }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Auto-locate package.json directory
+        id: locate
+        run: |
+          PKG=$(find . -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1 || true)
+          if [ -z "$PKG" ]; then
+            echo "::error::package.json was NOT found anywhere in this repo!"
+            echo "Repo layout:"
+            find . -maxdepth 3 -not -path "./.git/*" | sort
+            exit 1
+          fi
+          DIR=$(dirname "$PKG")
+          echo "Found project at: $DIR"
+          echo "project_dir=$DIR" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         with:
@@ -30,61 +59,123 @@ jobs:
           python-version: "3.11"
 
       - name: Install system deps (ffmpeg + Chromium libs)
+        if: github.event.inputs.mode != 'bugcheck'
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || sudo apt-get install -y ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
 
       - name: Install Node & Python dependencies
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
           npm install --no-audit --no-fund
           python3 -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -r requirements.txt
 
-      - name: Typecheck TypeScript
-        run: npx tsc --noEmit
+      - name: Run Bugcheck & TypeScript check
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          mkdir -p out
+          {
+            echo "=== BUGCHECK REPORT ==="
+            echo "Project dir: ${{ steps.locate.outputs.project_dir }}"
+            echo "Mode: ${{ github.event.inputs.mode }}"
+            echo "Node: $(node -v) | Python: $(.venv/bin/python --version)"
+            echo "--- Files check ---"
+            ls -lh package.json requirements.txt projects/names_float/cast.json projects/names_float/story.json projects/names_float/script.txt projects/names_float/audio/narration.wav
+            echo "SFX wav count: $(ls -1 sfx/*.wav 2>/dev/null | wc -l)"
+            echo "--- py_compile ---"
+            .venv/bin/python -m py_compile scripts/*.py projects/names_float/*.py && echo "py_compile: OK"
+            echo "--- tsc --noEmit ---"
+          } > out/bugcheck_report.txt 2>&1
+          npx tsc --noEmit 2>&1 | tee -a out/bugcheck_report.txt
+          echo "tsc: OK" >> out/bugcheck_report.txt
 
       - name: Align narration -> words.json
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          .venv/bin/python scripts/align.py projects/names_float/audio/narration.wav projects/names_float/script.txt projects/names_float/words.json
+          .venv/bin/python scripts/align.py projects/names_float/audio/narration.wav projects/names_float/script.txt projects/names_float/words.json 2>&1 | tee -a out/bugcheck_report.txt
 
       - name: Build final.json & storyboard.json
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          npx tsx scripts/build-video.ts projects/names_float
-          npx tsx scripts/storyboard.ts projects/names_float
+          npx tsx scripts/build-video.ts projects/names_float 2>&1 | tee -a out/bugcheck_report.txt
+          npx tsx scripts/storyboard.ts projects/names_float 2>&1 | tee -a out/bugcheck_report.txt
 
       - name: Mix narration + SFX -> public/audio/names_float.wav
+        if: github.event.inputs.mode != 'bugcheck' && github.event.inputs.mode != 'castsheet'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
           .venv/bin/python scripts/mix_audio.py projects/names_float/audio/narration.wav projects/names_float/words.json public/audio/names_float.wav --sounds projects/names_float/sounds.json --sfx-dir sfx
 
-      - name: Read total frame count
+      - name: Compute frame count & chunk matrix
         id: meta
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          FRAMES=$(python3 - << 'PY'
+          python3 - << 'PY' >> "$GITHUB_OUTPUT"
           import json
           d = json.load(open("projects/names_float/final.json"))
-          print(sum(s["frames"] for s in d["shots"]["shots"]))
+          total = sum(s["frames"] for s in d["shots"]["shots"])
+          n = int("${{ github.event.inputs.chunks }}" or "10")
+          print(f"total_frames={total}")
+          print(f"chunk_matrix={json.dumps(list(range(n)))}")
           PY
-          )
-          echo "total_frames=$FRAMES" >> "$GITHUB_OUTPUT"
-          echo "Total frames: $FRAMES"
+          cat "$GITHUB_OUTPUT" | tail -n 2
 
-      - name: Upload built project bundle
+      - name: Upload built project bundle & bugcheck report
         uses: actions/upload-artifact@v4
         with:
           name: built-project
           path: |
-            projects/names_float/words.json
-            projects/names_float/final.json
-            projects/names_float/storyboard.json
-            projects/names_float/beats.md
-            projects/names_float/sounds.json
-            public/audio/names_float.wav
+            ${{ steps.locate.outputs.project_dir }}/out/bugcheck_report.txt
+            ${{ steps.locate.outputs.project_dir }}/projects/names_float/words.json
+            ${{ steps.locate.outputs.project_dir }}/projects/names_float/final.json
+            ${{ steps.locate.outputs.project_dir }}/projects/names_float/storyboard.json
+            ${{ steps.locate.outputs.project_dir }}/projects/names_float/beats.md
+            ${{ steps.locate.outputs.project_dir }}/projects/names_float/sounds.json
+            ${{ steps.locate.outputs.project_dir }}/public/audio/names_float.wav
+          if-no-files-found: warn
           retention-days: 7
 
-  preview:
+  castsheet:
     needs: setup
-    if: github.event.inputs.mode == 'preview'
+    if: github.event.inputs.mode == 'castsheet' || github.event.inputs.mode == 'preview_10s'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/download-artifact@v4
+        with:
+          name: built-project
+          path: ${{ needs.setup.outputs.project_dir }}
+      - name: Install Chromium libs & Node packages
+        working-directory: ${{ needs.setup.outputs.project_dir }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || true
+          npm install --no-audit --no-fund
+      - name: Render CastSheet & FaceSheet
+        working-directory: ${{ needs.setup.outputs.project_dir }}
+        run: |
+          mkdir -p out
+          npx tsx scripts/sheet-props.ts projects/names_float sheet.cast
+          npx remotion still src/index.ts CastSheet out/names_float_cast.png --props=projects/names_float/sheet.json --gl=swangle --timeout=180000
+          npx tsx scripts/sheet-props.ts projects/names_float sheet.faces
+          npx remotion still src/index.ts FaceSheet out/names_float_faces.png --props=projects/names_float/sheet.json --gl=swangle --timeout=180000
+      - name: Upload CastSheet & FaceSheet
+        uses: actions/upload-artifact@v4
+        with:
+          name: cast-and-face-sheets
+          path: |
+            ${{ needs.setup.outputs.project_dir }}/out/names_float_cast.png
+            ${{ needs.setup.outputs.project_dir }}/out/names_float_faces.png
+          retention-days: 14
+
+  preview_10s:
+    needs: setup
+    if: github.event.inputs.mode == 'preview_10s'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -92,39 +183,25 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Download built project bundle
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: built-project
-          path: .
-      - name: Install system deps & packages
+          path: ${{ needs.setup.outputs.project_dir }}
+      - name: Install Chromium libs & Node packages
+        working-directory: ${{ needs.setup.outputs.project_dir }}
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || true
           npm install --no-audit --no-fund
-          python3 -m venv .venv
-          .venv/bin/python -m pip install -r requirements.txt
-      - name: Render CastSheet & FaceSheet
+      - name: Render 10s preview clip (frames 0-299)
+        working-directory: ${{ needs.setup.outputs.project_dir }}
         run: |
           mkdir -p out
-          npx tsx scripts/sheet-props.ts projects/names_float sheet.cast
-          npx remotion still src/index.ts CastSheet out/names_float_cast.png --props=projects/names_float/sheet.json --gl=swangle --timeout=180000
-          npx tsx scripts/sheet-props.ts projects/names_float sheet.faces
-          npx remotion still src/index.ts FaceSheet out/names_float_faces.png --props=projects/names_float/sheet.json --gl=swangle --timeout=180000
-      - name: Render 10s preview clip (frames 0-299)
-        run: |
           npx remotion render src/index.ts Final out/names_float_preview_10s.mp4 --props=projects/names_float/final.json --frames=0-299 --gl=swangle --crf=16 --concurrency=2 --timeout=180000
-      - name: Upload preview outputs
+      - name: Upload 10s preview clip
         uses: actions/upload-artifact@v4
         with:
-          name: preview-outputs
-          path: |
-            out/names_float_cast.png
-            out/names_float_faces.png
-            out/names_float_preview_10s.mp4
-            projects/names_float/beats.md
+          name: preview-10s-mp4
+          path: ${{ needs.setup.outputs.project_dir }}/out/names_float_preview_10s.mp4
           retention-days: 14
 
   render_chunk:
@@ -134,60 +211,64 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 20
       matrix:
-        chunk: [0, 1, 2, 3]
+        chunk: ${{ fromJson(needs.setup.outputs.chunk_matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Download built project bundle
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: built-project
-          path: .
-      - name: Install system deps & Node packages
+          path: ${{ needs.setup.outputs.project_dir }}
+      - name: Install Chromium libs & Node packages
+        working-directory: ${{ needs.setup.outputs.project_dir }}
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || true
           npm install --no-audit --no-fund
       - name: Compute frame range & render chunk
+        working-directory: ${{ needs.setup.outputs.project_dir }}
         run: |
           mkdir -p out/chunks
           TOTAL=${{ needs.setup.outputs.total_frames }}
-          PARTS=4
+          PARTS=${{ github.event.inputs.chunks }}
           C=${{ matrix.chunk }}
           START=$(( (TOTAL * C) / PARTS ))
           END=$(( (TOTAL * (C + 1)) / PARTS - 1 ))
-          echo "Rendering chunk $C: frames $START..$END (of $TOTAL)"
-          npx remotion render src/index.ts Final out/chunks/chunk_${C}.mp4 --props=projects/names_float/final.json --frames=${START}-${END} --gl=swangle --crf=16 --concurrency=2 --timeout=240000
+          echo "Rendering chunk $C/$PARTS: frames $START..$END (of $TOTAL)"
+          npx remotion render src/index.ts Final out/chunks/chunk_$(printf '%03d' "$C").mp4 --props=projects/names_float/final.json --frames=${START}-${END} --gl=swangle --crf=16 --concurrency=2 --timeout=240000
       - name: Upload chunk
         uses: actions/upload-artifact@v4
         with:
           name: chunk-${{ matrix.chunk }}
-          path: out/chunks/chunk_${{ matrix.chunk }}.mp4
+          path: ${{ needs.setup.outputs.project_dir }}/out/chunks/chunk_*.mp4
           retention-days: 7
 
   assemble:
     needs: [setup, render_chunk]
     if: github.event.inputs.mode == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
-      - name: Download built audio & chunks
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: built-project
-          path: .
+          path: built
       - uses: actions/download-artifact@v4
         with:
           pattern: chunk-*
           path: chunks_in
           merge-multiple: true
-      - name: Concat chunks & attach mastered audio
+      - name: Concat all chunks & attach mastered audio
         run: |
           mkdir -p out
-          printf "file 'chunks_in/chunk_0.mp4'\nfile 'chunks_in/chunk_1.mp4'\nfile 'chunks_in/chunk_2.mp4'\nfile 'chunks_in/chunk_3.mp4'\n" > concat.txt
-          ffmpeg -y -f concat -safe 0 -i concat.txt -i public/audio/names_float.wav -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest out/names_float_FINAL.mp4
+          AUDIO=$(find built -name "names_float.wav" | head -n 1)
+          find chunks_in -name "chunk_*.mp4" | sort | sed "s/^/file '/; s/$/'/" > concat.txt
+          cat concat.txt
+          echo "Audio: $AUDIO"
+          ffmpeg -y -f concat -safe 0 -i concat.txt -i "$AUDIO" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -shortest out/names_float_FINAL.mp4
           ls -lh out/names_float_FINAL.mp4
       - name: Upload Final MP4
         uses: actions/upload-artifact@v4
