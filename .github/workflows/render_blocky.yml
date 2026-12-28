@@ -36,13 +36,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Auto-locate package.json directory
+      - name: Auto-unzip & locate package.json
         id: locate
         run: |
+          if [ ! -f package.json ] && ls *.zip >/dev/null 2>&1; then
+            Z=$(ls -1 *.zip | head -n 1)
+            echo "Unzipping $Z -> _proj/"
+            mkdir -p _proj
+            unzip -q -o "$Z" -d _proj
+          fi
           PKG=$(find . -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1 || true)
           if [ -z "$PKG" ]; then
-            echo "::error::package.json was NOT found anywhere in this repo!"
-            echo "Repo layout:"
+            echo "::error::package.json was NOT found!"
             find . -maxdepth 3 -not -path "./.git/*" | sort
             exit 1
           fi
@@ -147,6 +152,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Auto-unzip if needed
+        run: |
+          if [ ! -f package.json ] && ls *.zip >/dev/null 2>&1; then
+            mkdir -p _proj && unzip -q -o "$(ls -1 *.zip | head -n 1)" -d _proj
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: built-project
@@ -183,6 +193,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Auto-unzip if needed
+        run: |
+          if [ ! -f package.json ] && ls *.zip >/dev/null 2>&1; then
+            mkdir -p _proj && unzip -q -o "$(ls -1 *.zip | head -n 1)" -d _proj
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: built-project
@@ -219,6 +234,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Auto-unzip if needed
+        run: |
+          if [ ! -f package.json ] && ls *.zip >/dev/null 2>&1; then
+            mkdir -p _proj && unzip -q -o "$(ls -1 *.zip | head -n 1)" -d _proj
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: built-project
