@@ -28,7 +28,7 @@ on:
 jobs:
   setup:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 350
     outputs:
       project_dir: ${{ steps.locate.outputs.project_dir }}
       total_frames: ${{ steps.meta.outputs.total_frames }}
