@@ -77,6 +77,18 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -r requirements.txt
 
+      - name: Cache downloaded CC0 assets (Poly Haven & ambientCG)
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.locate.outputs.project_dir }}/public/assets
+          key: cc0-assets-${{ hashFiles('**/assets.json') }}
+
+      - name: Fetch automated CC0 HDRIs & NormalGL PBR textures
+        if: github.event.inputs.mode != 'bugcheck'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          python3 scripts/fetch_assets.py --auto-only
+
       - name: Run Bugcheck & TypeScript check
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
